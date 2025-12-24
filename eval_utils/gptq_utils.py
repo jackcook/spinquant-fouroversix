@@ -100,8 +100,6 @@ class GPTQ:
 
             W1 = W[:, i1:i2].clone()
             Q1 = torch.zeros_like(W1)
-            W_int1 = torch.zeros_like(W1)
-            Scale1 = torch.zeros_like(W1).to(Scale.dtype)
             Err1 = torch.zeros_like(W1)
             Losses1 = torch.zeros_like(W1)
             Hinv1 = Hinv[i1:i2, i1:i2]
@@ -122,11 +120,12 @@ class GPTQ:
                             idx = perm[idx]
                         self.quantizer = groups[idx // groupsize]
 
-                q, int_weight, scale = self.quantizer.fake_quantize(w.unsqueeze(1))
-                Q1[:, i] = q.flatten()
-                q = q.flatten()
-                W_int1[:, i] = int_weight.flatten()
-                Scale1[:, i] = scale.flatten()
+                q = (
+                    self.quantizer.quantize(w.reshape(-1, 16).bfloat16())
+                    .to(w.dtype)
+                    .flatten()
+                )
+                Q1[:, i] = q
 
                 Losses1[:, i] = (w - q) ** 2 / d**2
 
@@ -135,8 +134,6 @@ class GPTQ:
                 Err1[:, i] = err1
 
             Q[:, i1:i2] = Q1
-            W_int[:, i1:i2] = W_int1
-            Scale[:, i1:i2] = Scale1
             Losses[:, i1:i2] = Losses1 / 2
 
             W[:, i2:] -= Err1.matmul(Hinv[i1:i2, i2:])
@@ -146,11 +143,6 @@ class GPTQ:
         if actorder:
             Q = Q[:, invperm]
 
-        if export_to_et:
-            self.layer.register_buffer(
-                "int_weight", W_int.reshape(self.layer.weight.shape)
-            )
-            self.layer.register_buffer("scale", Scale)
         self.layer.weight.data = Q.reshape(self.layer.weight.shape).to(
             self.layer.weight.data.dtype
         )
@@ -186,39 +178,47 @@ def gptq_fwrd(model, dataloader, dev, args):
     layers[0] = layers[0].to(dev)
 
     dtype = next(iter(model.parameters())).dtype
-    inps = torch.zeros(
-        (args.nsamples, 2048, model.config.hidden_size), dtype=dtype, device=dev
-    )
-    cache = {"i": 0, "attention_mask": None}
+    inps = []
+    layer_kwargs = {}
 
+    # get input and kwargs to layer 0
+    # with_kwargs is only supported in PyTorch 2.0
+    # use this Catcher hack for now
     class Catcher(nn.Module):
         def __init__(self, module):
             super().__init__()
             self.module = module
 
         def forward(self, inp, **kwargs):
-            inps[cache["i"]] = inp
-            cache["i"] += 1
-            cache["attention_mask"] = kwargs["attention_mask"]
-            cache["position_ids"] = kwargs["position_ids"]
-            raise ValueError
+            inps.append(inp)
+            layer_kwargs.update(kwargs)
+            raise ValueError  # early exit to break later inference
 
+    # patch layer 0 to catch input and kwargs
     layers[0] = Catcher(layers[0])
+    if model.__class__.__name__ == "Qwen3ForCausalLM":
+        layers[0].attention_type = layers[0].module.attention_type
     for batch in dataloader:
         try:
             model(batch[0].to(dev))
         except ValueError:
             pass
-    layers[0] = layers[0].module
+    layers[0] = layers[0].module  # restore
 
-    layers[0] = layers[0].cpu()
     model.model.embed_tokens = model.model.embed_tokens.cpu()
     model.model.norm = model.model.norm.cpu()
-    torch.cuda.empty_cache()
+    layers[0] = layers[0].cpu()
 
+    torch.cuda.empty_cache()
+    inps_tensor = torch.zeros(
+        len(inps), inps[0].shape[1], inps[0].shape[2], dtype=dtype, device=dev
+    )
+
+    for i, inp in enumerate(inps):
+        inps_tensor[i] = inp[0].to(dev)
+
+    inps = inps_tensor
     outs = torch.zeros_like(inps)
-    attention_mask = cache["attention_mask"]
-    position_ids = cache["position_ids"]
 
     quantizers = {}
     sequential = [
@@ -255,6 +255,7 @@ def gptq_fwrd(model, dataloader, dev, args):
                     perchannel=True,
                     sym=layer_weight_sym,
                     mse=args.w_clip,
+                    scale_rule=args.w_scale_rule,
                 )
 
             def add_batch(name):
@@ -269,8 +270,7 @@ def gptq_fwrd(model, dataloader, dev, args):
             for j in range(args.nsamples):
                 outs[j] = layer(
                     inps[j].unsqueeze(0),
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
+                    **layer_kwargs,
                 )[0]
             for h in handles:
                 h.remove()
@@ -290,8 +290,7 @@ def gptq_fwrd(model, dataloader, dev, args):
         for j in range(args.nsamples):
             outs[j] = layer(
                 inps[j].unsqueeze(0),
-                attention_mask=attention_mask,
-                position_ids=position_ids,
+                **layer_kwargs,
             )[0]
 
         layers[i] = layer.cpu()
@@ -346,14 +345,12 @@ def rtn_fwrd(model, dev, args, custom_layers=None):
                 sym=not (args.w_asym),
                 mse=args.w_clip,
                 weight_groupsize=w_groupsize,
+                scale_rule=args.w_scale_rule,
             )
             W = subset[name].weight.data
             quantizer.find_params(W)
-            q, int_weight, scale = quantizer.fake_quantize(W)
+            q = quantizer.quantize(W)
             subset[name].weight.data = q.to(next(iter(layer.parameters())).dtype)
-            if args.export_to_et:
-                subset[name].register_buffer("int_weight", int_weight)
-                subset[name].register_buffer("scale", scale)
             quantizers["model.layers.%d.%s" % (i, name)] = quantizer.cpu()
         layers[i] = layer.cpu()
         torch.cuda.empty_cache()

@@ -13,11 +13,12 @@ import datasets
 import torch
 import torch.distributed as dist
 from torch import nn
-from transformers import LlamaTokenizerFast, Trainer, default_data_collator
+from transformers import AutoTokenizer, Trainer, default_data_collator
 import transformers
 from train_utils.fsdp_trainer import FSDPTrainer
 from train_utils.main import prepare_model
 from train_utils.modeling_llama_quant import LlamaForCausalLM as LlamaForCausalLMQuant
+from train_utils.modeling_qwen3_quant import Qwen3ForCausalLM as Qwen3ForCausalLMQuant
 from train_utils.optimizer import SGDG
 from utils.data_utils import CustomJsonDataset
 from utils.hadamard_utils import random_hadamard_matrix
@@ -57,12 +58,22 @@ def train() -> None:
         config.tie_word_embeddings = False
         process_word_embeddings = True
     dtype = torch.bfloat16 if training_args.bf16 else torch.float16
-    model = LlamaForCausalLMQuant.from_pretrained(
-        pretrained_model_name_or_path=model_args.input_model,
-        config=config,
-        torch_dtype=dtype,
-        token=model_args.access_token,
-    )
+    if "meta-llama" in model_args.input_model:
+        model = LlamaForCausalLMQuant.from_pretrained(
+            pretrained_model_name_or_path=model_args.input_model,
+            config=config,
+            torch_dtype=dtype,
+            token=model_args.access_token,
+        )
+    elif "Qwen3" in model_args.input_model:
+        model = Qwen3ForCausalLMQuant.from_pretrained(
+            pretrained_model_name_or_path=model_args.input_model,
+            config=config,
+            torch_dtype=dtype,
+            token=model_args.access_token,
+        )
+    else:
+        raise ValueError(f"Unsupported model: {model_args.input_model}")
     if process_word_embeddings:
         model.lm_head.weight.data = model.model.embed_tokens.weight.data.clone()
 
@@ -80,7 +91,7 @@ def train() -> None:
     if local_rank == 0:
         log.info("Model init completed for training {}".format(model))
         log.info("Start to load tokenizer...")
-    tokenizer = LlamaTokenizerFast.from_pretrained(
+    tokenizer = AutoTokenizer.from_pretrained(
         pretrained_model_name_or_path=model_args.input_model,
         cache_dir=training_args.cache_dir,
         model_max_length=training_args.model_max_length,

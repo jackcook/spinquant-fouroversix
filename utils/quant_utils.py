@@ -17,6 +17,9 @@ from train_utils.quant_linear import QuantizeLinear
 from utils import hadamard_utils
 from utils.utils import HadamardTransform
 
+from fouroversix import AdaptiveBlockScalingRule, quantize_to_fp4
+from fouroversix.quantize.reference import dequantize_from_fp4
+
 
 def get_minq_maxq(bits, sym):
     if sym:
@@ -60,15 +63,29 @@ def sym_quant_dequant(x, scale, maxq):
 
 class STEQuantize(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, scale, maxq):
-        scale = scale.to(x.device)
-        q = torch.clamp(torch.round(x / scale), -(maxq + 1), maxq)
-        return scale * q
+    def forward(ctx, x, scale, maxq, scale_rule):
+        if x.ndim == 2:
+            x_e2m1, x_e4m3, x_normconst = quantize_to_fp4(
+                x, scale_rule=AdaptiveBlockScalingRule(scale_rule)
+            )
+            return dequantize_from_fp4(x_e2m1, x_e4m3, x_normconst)
+        elif x.ndim == 3:
+            out = torch.empty_like(x)
+            for i in range(x.shape[0]):
+                x_e2m1, x_e4m3, x_normconst = quantize_to_fp4(
+                    x[i], scale_rule=AdaptiveBlockScalingRule(scale_rule)
+                )
+                out[i] = dequantize_from_fp4(x_e2m1, x_e4m3, x_normconst)[
+                    : x.shape[1], : x.shape[2]
+                ].contiguous()
+            return out
+        else:
+            raise ValueError(f"Unsupported dimension: {x.ndim}")
 
     @staticmethod
     def backward(ctx, grad_output):
         # Straight-through estimator: just pass the gradient through
-        return grad_output, None, None
+        return grad_output, None, None, None
 
 
 class AsymSTEQuantize(torch.autograd.Function):
@@ -106,7 +123,9 @@ class ActQuantizer(torch.nn.Module):
         if self.bits == 16:
             return x
         elif self.sym:
-            return STEQuantize.apply(x, self.scale, self.maxq).to(x_dtype)
+            return STEQuantize.apply(x, self.scale, self.maxq, self.scale_rule).to(
+                x_dtype
+            )
         return AsymSTEQuantize.apply(x, self.scale, self.zero, self.maxq).to(x_dtype)
 
     # Different from `forward`, this method returns quantized integers, scales (and zeros if asymmetric).
@@ -117,85 +136,32 @@ class ActQuantizer(torch.nn.Module):
             return asym_quant(x, self.scale, self.zero, self.maxq)
 
     def configure(
-        self, bits: int, groupsize: int = -1, sym: bool = False, clip_ratio: float = 1.0
+        self,
+        bits: int,
+        groupsize: int = -1,
+        sym: bool = False,
+        clip_ratio: float = 1.0,
+        scale_rule: str = "mse",
     ) -> None:
         _, self.maxq = get_minq_maxq(bits, sym)
         self.bits = bits
         self.groupsize = groupsize
         self.sym = sym
         self.clip_ratio = clip_ratio
+        self.scale_rule = scale_rule
         assert (
             self.clip_ratio <= 1 and self.clip_ratio > 0
         ), "Clip ratio should be in (0, 1]"
 
-    def find_params_per_token_groupwise(self, x) -> None:
-        init_shape = x.shape
-        reshaped_x = x.reshape(
-            -1, x.shape[-2], x.shape[-1] // self.groupsize, self.groupsize
-        )
-
-        xmax = torch.amax(reshaped_x, dim=3, keepdim=True) * self.clip_ratio
-        xmin = torch.amin(reshaped_x, dim=3, keepdim=True) * self.clip_ratio
-        if self.sym:
-            xmax = torch.maximum(torch.abs(xmin), xmax)
-            tmp = xmax == 0
-            self.scale = xmax / self.maxq
-            self.scale[tmp] = 1
-            self.zero = torch.zeros_like(self.scale)
-        else:
-            tmp = (xmin == 0) & (xmax == 0)
-            xmin[tmp] = -1
-            xmax[tmp] = +1
-            self.scale = (xmax - xmin) / self.maxq
-            self.zero = torch.round(-xmin / self.scale)
-
-        self.scale = self.scale.repeat(1, 1, 1, self.groupsize).reshape(init_shape)
-        self.zero = self.zero.repeat(1, 1, 1, self.groupsize).reshape(init_shape)
-
-    def find_params(self, x) -> None:
-        if self.bits == 16:
-            return
-
-        dev = x.device
-        self.maxq = self.maxq.to(dev)
-
-        init_shape = x.shape
-
-        if self.groupsize > 0:
-            # group-wise per-token quantization
-            self.find_params_per_token_groupwise(x)
-            # utils.cleanup_memory(verbos=False)
-            return
-
-        reshaped_x = x.reshape((-1, x.shape[-1]))
-
-        tmp = torch.zeros(reshaped_x.shape[0], device=dev)
-        xmin = torch.minimum(reshaped_x.min(1)[0], tmp) * self.clip_ratio
-        xmax = torch.maximum(reshaped_x.max(1)[0], tmp) * self.clip_ratio
-        if self.sym:
-            xmax = torch.maximum(torch.abs(xmin), xmax)
-            tmp = xmax == 0
-            self.scale = (xmax / self.maxq).unsqueeze(1).repeat(1, reshaped_x.shape[-1])
-            self.scale[tmp] = 1
-            self.scale = self.scale.reshape(init_shape)
-            self.zero = torch.zeros_like(self.scale)
-        else:
-            tmp = (xmin == 0) & (xmax == 0)
-            xmin[tmp] = -1
-            xmax[tmp] = +1
-            self.scale = (xmax - xmin) / self.maxq
-            self.zero = torch.round(-xmin / self.scale)
-
-            self.scale = (
-                self.scale.unsqueeze(1)
-                .repeat(1, reshaped_x.shape[-1])
-                .reshape(init_shape)
-            )
-            self.zero = (
-                self.zero.unsqueeze(1)
-                .repeat(1, reshaped_x.shape[-1])
-                .reshape(init_shape)
-            )
+    def find_params(
+        self,
+        x: torch.Tensor,
+        # MSE observer quantization params
+        scale_search_iters: int = 100,
+        max_scale_shrink_factor: float = 0.80,
+        error_norm: float = 2.4,
+    ) -> None:
+        pass
 
 
 class ActQuantWrapper(torch.nn.Module):
@@ -316,6 +282,7 @@ class WeightQuantizer(torch.nn.Module):
         grid: int = 100,
         maxshrink: float = 0.8,
         weight_groupsize: int = -1,
+        scale_rule: str = "mse",
     ) -> None:
         self.bits = bits
         self.perchannel = perchannel
@@ -325,145 +292,23 @@ class WeightQuantizer(torch.nn.Module):
         self.grid = grid
         self.maxshrink = maxshrink
         self.weight_groupsize = weight_groupsize
+        self.scale_rule = scale_rule
         if sym:
             self.maxq = torch.tensor(2 ** (bits - 1) - 1)
         else:
             self.maxq = torch.tensor(2**bits - 1)
 
-    def find_params_weight_groupwise(self, x) -> None:
-        init_shape = x.shape
-        x = x.reshape(
-            x.shape[-2], x.shape[-1] // self.weight_groupsize, self.weight_groupsize
-        )
-
-        xmax = torch.amax(x, dim=-1, keepdim=True)
-        xmin = torch.amin(x, dim=-1, keepdim=True)
-
-        if self.sym:
-            xmax = torch.maximum(torch.abs(xmin), xmax).clamp(min=1e-5)
-            self.scale = xmax / self.maxq
-            self.zero = torch.zeros_like(self.scale)
-        else:
-            tmp = (xmin == 0) & (xmax == 0)
-            xmin[tmp] = -1
-            xmax[tmp] = +1
-            self.scale = (xmax - xmin).clamp(min=1e-5) / self.maxq
-            self.zero = torch.round(-xmin / self.scale)
-
-        self.scale = self.scale.repeat(1, 1, self.weight_groupsize)
-        self.zero = self.zero.repeat(1, 1, self.weight_groupsize)
-
-        if self.mse:
-            best = torch.full(
-                [x.shape[0], x.shape[1]], float("inf"), device=x.device
-            ).type_as(x)
-            for i in range(int(self.maxshrink * self.grid)):
-                p = 1 - i / self.grid
-                xmin1 = p * xmin
-                xmax1 = p * xmax
-
-                if self.sym:
-                    scale1 = xmax1 / self.maxq
-                    zero1 = torch.zeros_like(scale1)
-                    scale1 = scale1.repeat(1, 1, self.weight_groupsize)
-                    zero1 = zero1.repeat(1, 1, self.weight_groupsize)
-                    q = sym_quant_dequant(x, scale1, self.maxq)
-                else:
-                    scale1 = (xmax1 - xmin1) / self.maxq
-                    zero1 = torch.round(-xmin1 / scale1)
-                    scale1 = scale1.repeat(1, 1, self.weight_groupsize)
-                    zero1 = zero1.repeat(1, 1, self.weight_groupsize)
-                    q = asym_quant_dequant(x, scale1, zero1, self.maxq)
-
-                q -= x
-                q.abs_()
-                q.pow_(self.norm)
-                err = torch.sum(q, -1)
-                tmp = err < best
-                if torch.any(tmp):
-                    best[tmp] = err[tmp]
-                    self.scale[tmp] = scale1[tmp]
-                    self.zero[tmp] = zero1[tmp]
-
-        self.scale = self.scale.reshape(init_shape)
-        self.zero = self.zero.reshape(init_shape)
-
     def find_params(self, x) -> None:
-        if self.bits == 16:
-            return
-        dev = x.device
-        self.maxq = self.maxq.to(dev)
-
-        shape = x.shape
-
-        if self.weight_groupsize > 0:
-            # group-wise per-token quantization
-            self.find_params_weight_groupwise(x)
-            # utils.cleanup_memory(verbos=False)
-            return
-        elif self.perchannel:
-            x = x.flatten(1)
-        else:
-            x = x.flatten().unsqueeze(0)
-
-        tmp = torch.zeros(x.shape[0], device=dev)
-        xmin = torch.minimum(x.min(1)[0], tmp)
-        xmax = torch.maximum(x.max(1)[0], tmp)
-
-        if self.sym:
-            xmax = torch.maximum(torch.abs(xmin), xmax).clamp(min=1e-5)
-            self.scale = xmax / self.maxq
-            self.zero = torch.zeros_like(self.scale)
-        else:
-            tmp = (xmin == 0) & (xmax == 0)
-            xmin[tmp] = -1
-            xmax[tmp] = +1
-            self.scale = (xmax - xmin).clamp(min=1e-5) / self.maxq
-            self.zero = torch.round(-xmin / self.scale)
-
-        if self.mse:
-            best = torch.full([x.shape[0]], float("inf"), device=dev)
-            for i in range(int(self.maxshrink * self.grid)):
-                p = 1 - i / self.grid
-                xmin1 = p * xmin
-                xmax1 = p * xmax
-
-                if self.sym:
-                    scale1 = xmax1 / self.maxq
-                    zero1 = torch.zeros_like(scale1)
-                    q = sym_quant_dequant(x, scale1.unsqueeze(1), self.maxq)
-                else:
-                    scale1 = (xmax1 - xmin1) / self.maxq
-                    zero1 = torch.round(-xmin1 / scale1)
-                    q = asym_quant_dequant(
-                        x, scale1.unsqueeze(1), zero1.unsqueeze(1), self.maxq
-                    )
-
-                q -= x
-                q.abs_()
-                q.pow_(self.norm)
-                err = torch.sum(q, 1)
-                tmp = err < best
-                if torch.any(tmp):
-                    best[tmp] = err[tmp]
-                    self.scale[tmp] = scale1[tmp]
-                    self.zero[tmp] = zero1[tmp]
-        if not self.perchannel:
-            tmp = shape[0]
-            self.scale = self.scale.repeat(tmp)
-            self.zero = self.zero.repeat(tmp)
-
-        shape = [-1] + [1] * (len(shape) - 1)
-        self.scale = self.scale.reshape(shape)
-        self.zero = self.zero.reshape(shape)
-        return
+        pass
 
     # TODO: This should be better refactored into `forward`, which applies quantize and dequantize. A new method `quantize` should be added (if needed) to return the quantized integers and scales, like in ActQuantizer.
     def quantize(self, x):
         x_dtype = x.dtype
         if self.ready() and self.bits < 16:
             if self.sym:
-                return STEQuantize.apply(x, self.scale, self.maxq).to(x_dtype)
+                return STEQuantize.apply(x, self.scale, self.maxq, self.scale_rule).to(
+                    x_dtype
+                )
             return AsymSTEQuantize.apply(x, self.scale, self.zero, self.maxq).to(
                 x_dtype
             )

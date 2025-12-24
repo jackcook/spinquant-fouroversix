@@ -40,15 +40,9 @@ def evaluator(model, testenc, dev, args):
     input_ids = [input_ids[i : i + batch_size] for i in range(0, nsamples, batch_size)]
     nbatches = len(input_ids)
 
-    dtype = next(iter(model.parameters())).dtype
     # The input of the first decoder layer.
-    inps = torch.zeros(
-        (nbatches, batch_size, model.seqlen, model.config.hidden_size),
-        dtype=dtype,
-        device=dev,
-    )
-    inps = [0] * nbatches
-    cache = {"i": 0, "attention_mask": None}
+    inps = []
+    layer_kwargs = {}
 
     class Catcher(torch.nn.Module):
         def __init__(self, module):
@@ -56,29 +50,25 @@ def evaluator(model, testenc, dev, args):
             self.module = module
 
         def forward(self, inp, **kwargs):
-            inps[cache["i"]] = inp
-            cache["i"] += 1
-            cache["attention_mask"] = kwargs["attention_mask"]
-            cache["position_ids"] = kwargs["position_ids"]
+            inps.append(inp)
+            layer_kwargs.update(kwargs)
             raise ValueError
 
     layers[0] = Catcher(layers[0])
+    if model.__class__.__name__ == "Qwen3ForCausalLM":
+        layers[0].attention_type = layers[0].module.attention_type
 
-    for i in range(nbatches):
-        batch = input_ids[i]
-        try:
-            model(batch)
-        except ValueError:
-            pass
     layers[0] = layers[0].module
+    inps = inps[0]
+
     layers[0] = layers[0].cpu()
 
     model.model.embed_tokens = model.model.embed_tokens.cpu()
-    position_ids = cache["position_ids"]
+    position_ids = layer_kwargs["position_ids"]
 
     torch.cuda.empty_cache()
     outs = [0] * nbatches
-    attention_mask = cache["attention_mask"]
+    attention_mask = layer_kwargs["attention_mask"]
 
     for i in tqdm(range(len(layers)), desc="(Eval) Layers"):
         layer = layers[i].to(dev)
@@ -90,6 +80,12 @@ def evaluator(model, testenc, dev, args):
             os.makedirs(os.path.dirname(save_path), exist_ok=True)
             torch.save(captured_io, save_path)
             logging.info(f"Dumped layer input and output to: {save_path}")
+
+        inps = inps.to(next(layer.parameters()).device)
+        inps = layer(inps, **layer_kwargs)
+
+        if isinstance(inps, tuple):
+            inps = inps[0]
 
         for j in range(nbatches):
             outs[j] = layer(
