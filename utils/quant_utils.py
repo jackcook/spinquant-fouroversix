@@ -18,7 +18,6 @@ from utils import hadamard_utils
 from utils.utils import HadamardTransform
 
 from fouroversix import AdaptiveBlockScalingRule, quantize_to_fp4
-from fouroversix.quantize.reference import dequantize_from_fp4
 
 
 def get_minq_maxq(bits, sym):
@@ -65,19 +64,17 @@ class STEQuantize(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, scale, maxq, scale_rule):
         if x.ndim == 2:
-            x_e2m1, x_e4m3, x_normconst = quantize_to_fp4(
-                x, scale_rule=AdaptiveBlockScalingRule(scale_rule)
-            )
-            return dequantize_from_fp4(x_e2m1, x_e4m3, x_normconst)
+            return quantize_to_fp4(
+                x,
+                scale_rule=AdaptiveBlockScalingRule(scale_rule),
+            ).dequantize()
         elif x.ndim == 3:
             out = torch.empty_like(x)
             for i in range(x.shape[0]):
-                x_e2m1, x_e4m3, x_normconst = quantize_to_fp4(
-                    x[i], scale_rule=AdaptiveBlockScalingRule(scale_rule)
-                )
-                out[i] = dequantize_from_fp4(x_e2m1, x_e4m3, x_normconst)[
-                    : x.shape[1], : x.shape[2]
-                ].contiguous()
+                out[i] = quantize_to_fp4(
+                    x[i],
+                    scale_rule=AdaptiveBlockScalingRule(scale_rule),
+                ).dequantize()
             return out
         else:
             raise ValueError(f"Unsupported dimension: {x.ndim}")
