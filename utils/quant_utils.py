@@ -17,7 +17,7 @@ from train_utils.quant_linear import QuantizeLinear
 from utils import hadamard_utils
 from utils.utils import HadamardTransform
 
-from fouroversix import AdaptiveBlockScalingRule, quantize_to_fp4
+from fouroversix import QuantizationConfig, quantize_to_fp4
 
 
 def get_minq_maxq(bits, sym):
@@ -64,16 +64,18 @@ class STEQuantize(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, scale, maxq, scale_rule):
         if x.ndim == 2:
+            config = QuantizationConfig(scale_rule=scale_rule)
             return quantize_to_fp4(
                 x,
-                scale_rule=AdaptiveBlockScalingRule(scale_rule),
+                config=config,
             ).dequantize()
         elif x.ndim == 3:
             out = torch.empty_like(x)
             for i in range(x.shape[0]):
+                config = QuantizationConfig(scale_rule=scale_rule)
                 out[i] = quantize_to_fp4(
                     x[i],
-                    scale_rule=AdaptiveBlockScalingRule(scale_rule),
+                    config=config,
                 ).dequantize()
             return out
         else:

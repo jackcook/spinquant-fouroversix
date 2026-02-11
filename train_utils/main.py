@@ -80,7 +80,7 @@ def prepare_model(args, model):
                 groupsize=layer_groupsize,
                 sym=layer_a_sym,
                 clip_ratio=layer_a_clip,
-                scale_rule=args.a_scale_rule,
+                scale_rule=args.activation_scale_rule,
             )
 
     if args.k_bits < 16:
