@@ -106,7 +106,7 @@ def parser_gen():
         "--activation_scale_rule",
         type=str,
         default="mse",
-        choices=["static_4", "static_6", "mse", "abs_max", "l1_norm"],
+        choices=["static_4", "static_6", "mse", "abs_max", "mae"],
         help="Scale rule for activation quantization.",
     )
 
@@ -146,7 +146,7 @@ def parser_gen():
         "--weight_scale_rule",
         type=str,
         default="mse",
-        choices=["static_4", "static_6", "mse", "abs_max", "l1_norm"],
+        choices=["static_4", "static_6", "mse", "abs_max", "mae"],
         help="Scale rule for weight quantization.",
     )
     parser.add_argument(
