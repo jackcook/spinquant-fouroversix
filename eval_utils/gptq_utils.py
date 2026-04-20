@@ -255,7 +255,8 @@ def gptq_fwrd(model, dataloader, dev, args):
                     perchannel=True,
                     sym=layer_weight_sym,
                     mse=args.w_clip,
-                    scale_rule=args.weight_scale_rule,
+                    scale_rule=args.w_scale_rule,
+                    dtype=args.w_dtype,
                 )
 
             def add_batch(name):
@@ -345,7 +346,8 @@ def rtn_fwrd(model, dev, args, custom_layers=None):
                 sym=not (args.w_asym),
                 mse=args.w_clip,
                 weight_groupsize=w_groupsize,
-                scale_rule=args.weight_scale_rule,
+                scale_rule=args.w_scale_rule,
+                dtype=args.w_dtype,
             )
             W = subset[name].weight.data
             quantizer.find_params(W)

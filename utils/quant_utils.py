@@ -17,7 +17,7 @@ from train_utils.quant_linear import QuantizeLinear
 from utils import hadamard_utils
 from utils.utils import HadamardTransform
 
-from fouroversix import QuantizationConfig, quantize_to_fp4
+from fouroversix import QuantizationConfig, quantize
 
 
 def get_minq_maxq(bits, sym):
@@ -62,21 +62,23 @@ def sym_quant_dequant(x, scale, maxq):
 
 class STEQuantize(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, scale, maxq, scale_rule):
+    def forward(ctx, x, scale, maxq, scale_rule, dtype):
         if x.ndim == 2:
-            config = QuantizationConfig(scale_rule=scale_rule)
-            return quantize_to_fp4(
-                x,
-                config=config,
-            ).dequantize()
+            config = QuantizationConfig(
+                pseudo_quantize=True,
+                scale_rule=scale_rule,
+                dtype=dtype,
+            )
+            return quantize(x, config=config)
         elif x.ndim == 3:
             out = torch.empty_like(x)
             for i in range(x.shape[0]):
-                config = QuantizationConfig(scale_rule=scale_rule)
-                out[i] = quantize_to_fp4(
-                    x[i],
-                    config=config,
-                ).dequantize()
+                config = QuantizationConfig(
+                    pseudo_quantize=True,
+                    scale_rule=scale_rule,
+                    dtype=dtype,
+                )
+                out[i] = quantize(x[i], config=config)
             return out
         else:
             raise ValueError(f"Unsupported dimension: {x.ndim}")
@@ -84,7 +86,7 @@ class STEQuantize(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         # Straight-through estimator: just pass the gradient through
-        return grad_output, None, None, None
+        return grad_output, None, None, None, None
 
 
 class AsymSTEQuantize(torch.autograd.Function):
@@ -122,9 +124,13 @@ class ActQuantizer(torch.nn.Module):
         if self.bits == 16:
             return x
         elif self.sym:
-            return STEQuantize.apply(x, self.scale, self.maxq, self.scale_rule).to(
-                x_dtype
-            )
+            return STEQuantize.apply(
+                x,
+                self.scale,
+                self.maxq,
+                self.scale_rule,
+                self.dtype,
+            ).to(x_dtype)
         return AsymSTEQuantize.apply(x, self.scale, self.zero, self.maxq).to(x_dtype)
 
     # Different from `forward`, this method returns quantized integers, scales (and zeros if asymmetric).
@@ -141,6 +147,7 @@ class ActQuantizer(torch.nn.Module):
         sym: bool = False,
         clip_ratio: float = 1.0,
         scale_rule: str = "mse",
+        dtype: str = "nvfp4",
     ) -> None:
         _, self.maxq = get_minq_maxq(bits, sym)
         self.bits = bits
@@ -148,6 +155,7 @@ class ActQuantizer(torch.nn.Module):
         self.sym = sym
         self.clip_ratio = clip_ratio
         self.scale_rule = scale_rule
+        self.dtype = dtype
         assert (
             self.clip_ratio <= 1 and self.clip_ratio > 0
         ), "Clip ratio should be in (0, 1]"
@@ -282,6 +290,7 @@ class WeightQuantizer(torch.nn.Module):
         maxshrink: float = 0.8,
         weight_groupsize: int = -1,
         scale_rule: str = "mse",
+        dtype: str = "nvfp4",
     ) -> None:
         self.bits = bits
         self.perchannel = perchannel
@@ -292,6 +301,7 @@ class WeightQuantizer(torch.nn.Module):
         self.maxshrink = maxshrink
         self.weight_groupsize = weight_groupsize
         self.scale_rule = scale_rule
+        self.dtype = dtype
         if sym:
             self.maxq = torch.tensor(2 ** (bits - 1) - 1)
         else:
@@ -305,9 +315,13 @@ class WeightQuantizer(torch.nn.Module):
         x_dtype = x.dtype
         if self.ready() and self.bits < 16:
             if self.sym:
-                return STEQuantize.apply(x, self.scale, self.maxq, self.scale_rule).to(
-                    x_dtype
-                )
+                return STEQuantize.apply(
+                    x,
+                    self.scale,
+                    self.maxq,
+                    self.scale_rule,
+                    self.dtype,
+                ).to(x_dtype)
             return AsymSTEQuantize.apply(x, self.scale, self.zero, self.maxq).to(
                 x_dtype
             )

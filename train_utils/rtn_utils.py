@@ -48,7 +48,8 @@ def rtn_fwrd(model, dev, args):
                 sym=not (args.w_asym),
                 mse=args.w_clip,
                 weight_groupsize=args.w_groupsize,
-                scale_rule=args.weight_scale_rule,
+                scale_rule=args.w_scale_rule,
+                dtype=args.w_dtype,
             )
             subset[name].quantizer = quantizer
 

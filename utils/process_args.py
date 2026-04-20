@@ -103,11 +103,18 @@ def parser_gen():
         help="Clip ratio for activation quantization. new_max = max * clip_ratio",
     )
     parser.add_argument(
-        "--activation_scale_rule",
+        "--a_scale_rule",
         type=str,
         default="mse",
         choices=["static_4", "static_6", "mse", "abs_max", "mae"],
         help="Scale rule for activation quantization.",
+    )
+    parser.add_argument(
+        "--a_dtype",
+        type=str,
+        default="nvfp4",
+        choices=["nvfp4", "if4", "mxfp4"],
+        help="Activation dtype.",
     )
 
     # Weight Quantization Arguments
@@ -143,11 +150,18 @@ def parser_gen():
                         We do not support arguments for clipping and we find the best clip ratio during the weight quantization""",
     )
     parser.add_argument(
-        "--weight_scale_rule",
+        "--w_scale_rule",
         type=str,
         default="mse",
         choices=["static_4", "static_6", "mse", "abs_max", "mae"],
         help="Scale rule for weight quantization.",
+    )
+    parser.add_argument(
+        "--w_dtype",
+        type=str,
+        default="nvfp4",
+        choices=["nvfp4", "if4", "mxfp4"],
+        help="Weight dtype.",
     )
     parser.add_argument(
         "--nsamples",

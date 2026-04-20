@@ -82,7 +82,9 @@ def ptq_model(args, model, model_args=None):
             if args.export_to_et:
                 save_dict = write_model_llama(
                     model.state_dict(), model.config, num_shards=1
-                )[0]  # Export num_shards == 1 for executorch
+                )[
+                    0
+                ]  # Export num_shards == 1 for executorch
                 save_dict = sanitize_checkpoint_from_spinquant(
                     save_dict, group_size=args.w_groupsize
                 )
@@ -132,7 +134,8 @@ def ptq_model(args, model, model_args=None):
                 groupsize=layer_groupsize,
                 sym=layer_a_sym,
                 clip_ratio=layer_a_clip,
-                scale_rule=args.activation_scale_rule,
+                scale_rule=args.a_scale_rule,
+                dtype=args.a_dtype,
             )
 
     if args.k_bits < 16:
